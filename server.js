@@ -73,6 +73,8 @@ CREATE INDEX IF NOT EXISTS idx_cq_church ON church_questions(church_id);
 for (const [col, def] of [['plan', "TEXT NOT NULL DEFAULT 'free'"], ['plan_expires_at', 'TEXT'], ['church_id', 'INTEGER']]) {
   try { db.exec(`ALTER TABLE users ADD COLUMN ${col} ${def}`); } catch (e) { /* already exists */ }
 }
+try { db.exec("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* already exists */ }
+db.prepare("UPDATE users SET is_admin = 1 WHERE email = ?").run('chukwudebelu.ojijieme@gmail.com');
 
 // ---- helpers ----
 const json = (res, code, obj) => {
@@ -231,7 +233,48 @@ const server = http.createServer(async (req, res) => {
     const best = {};
     for (const r of db.prepare('SELECT kind, MAX(score) s FROM events WHERE user_id = ? GROUP BY kind').all(u.id)) best[r.kind] = r.s;
     const ps = planStatus(u);
-    return json(res, 200, { user: { id: u.id, email: u.email, plan: ps.plan, plan_expires_at: ps.plan_expires_at }, stats: { games: st, best }, church: churchInfo({ ...u, ...ps }) });
+    return json(res, 200, { user: { id: u.id, email: u.email, plan: ps.plan, plan_expires_at: ps.plan_expires_at, is_admin: !!u.is_admin }, stats: { games: st, best }, church: churchInfo({ ...u, ...ps }) });
+  }
+
+  // ---- owner dashboard (admin only) ----
+  if (req.method === 'GET' && p.startsWith('/admin/')) {
+    const u = authedUser(req);
+    if (!u || !u.is_admin) return json(res, 403, { error: 'Owner access only' });
+    if (p === '/admin/summary') {
+      const users = db.prepare('SELECT COUNT(*) c FROM users').get().c;
+      const verified = db.prepare('SELECT COUNT(*) c FROM users WHERE email_verified = 1').get().c;
+      const allGames = db.prepare('SELECT COUNT(*) c FROM events').get().c;
+      const today = db.prepare("SELECT COUNT(*) c FROM events WHERE created_at >= datetime('now','start of day')").get().c;
+      const byMode = {};
+      for (const r of db.prepare('SELECT kind, COUNT(*) c FROM events GROUP BY kind').all()) byMode[r.kind] = r.c;
+      const planCounts = { free: 0, premium: 0, church: 0 };
+      for (const r of db.prepare('SELECT plan, COUNT(*) c FROM users GROUP BY plan').all()) planCounts[r.plan] = r.c;
+      const activeSubs = db.prepare("SELECT COUNT(*) c FROM users WHERE plan != 'free' AND (plan_expires_at IS NULL OR plan_expires_at > datetime('now'))").get().c;
+      const revenue = { premium: 0, church: 0, demo: true };
+      const premiumCount = db.prepare("SELECT COUNT(*) c FROM users WHERE plan IN ('premium_monthly','premium_yearly') AND (plan_expires_at IS NULL OR plan_expires_at > datetime('now'))").get().c;
+      const churchCount = db.prepare("SELECT COUNT(*) c FROM users WHERE plan = 'church_monthly' AND (plan_expires_at IS NULL OR plan_expires_at > datetime('now'))").get().c;
+      revenue.premium = premiumCount * 500;
+      revenue.church = churchCount * 10000;
+      const gamesByDay = db.prepare("SELECT date(created_at) d, COUNT(*) c FROM events WHERE created_at >= date('now','-14 days') GROUP BY d ORDER BY d").all();
+      const signupsByDay = db.prepare("SELECT date(created_at) d, COUNT(*) c FROM users WHERE created_at >= date('now','-14 days') GROUP BY d ORDER BY d").all();
+      const churches = db.prepare('SELECT COUNT(*) c FROM churches').get().c;
+      return json(res, 200, { users, verified, allGames, today, byMode, planCounts, activeSubs, revenue, gamesByDay, signupsByDay, churches });
+    }
+    if (p === '/admin/recent') {
+      const users = db.prepare('SELECT id, email, plan, email_verified, church_id, created_at FROM users ORDER BY id DESC LIMIT 20').all();
+      const games = db.prepare('SELECT e.kind, e.mode, e.score, e.correct, e.total, e.created_at, u.email FROM events e JOIN users u ON u.id = e.user_id ORDER BY e.id DESC LIMIT 20').all();
+      return json(res, 200, { users, games });
+    }
+    if (p === '/admin/churches') {
+      const rows = db.prepare('SELECT * FROM churches ORDER BY id DESC').all().map((c) => {
+        const members = db.prepare('SELECT COUNT(*) c FROM users WHERE church_id = ?').get(c.id).c;
+        const games = db.prepare(`SELECT COUNT(*) c FROM events e JOIN users m ON m.id = e.user_id WHERE m.church_id = ?`).get(c.id).c;
+        const admin = db.prepare('SELECT email FROM users WHERE id = ?').get(c.admin_user_id);
+        return { id: c.id, name: c.name, code: c.code, created_at: c.created_at, members, games, admin_email: admin?.email };
+      });
+      return json(res, 200, { churches: rows });
+    }
+    return json(res, 404, { error: 'Not found' });
   }
 
   // premium packs + church question pack
