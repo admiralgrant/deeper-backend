@@ -300,7 +300,7 @@ const server = http.createServer(async (req, res) => {
     let churchPack = null;
     if (u.church_id) {
       const cq = db.prepare('SELECT * FROM church_questions WHERE church_id = ?').all(u.church_id);
-      if (cq.length) churchPack = { key: 'church', title: 'My Church', blurb: 'Questions your church added', count: cq.length, locked: false };
+      churchPack = { key: 'church', title: 'My Church', blurb: 'Questions your church added', count: cq.length, locked: false };
     }
     return json(res, 200, { packs, churchPack, plan: ps.plan });
   }
