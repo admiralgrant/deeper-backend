@@ -12,8 +12,9 @@ require('fs').readFileSync('/root/omnicrm/apps/api/.env', 'utf8').split('\n').fo
 });
 const RESEND_KEY = process.env.RESEND_API_KEY || '';
 const APP_URL = process.env.DEEPER_APP_URL || 'https://admiralgrant.github.io/bible-quest';
-// Email verification is SUSPENDED until Resend delivery is fixed.
-// Accounts are auto-verified on signup; flip to '1' to require verification again.
+// Email verification is SUSPENDED until Resend delivery is fixed: new accounts can sign in
+// immediately but stay flagged email_verified=0 ("email not verified") in the records.
+// Flip to '1' to require verification again (sends the email and blocks login until verified).
 const REQUIRE_VERIFY = process.env.EMAIL_VERIFY_REQUIRED === '1';
 
 // ---- db ----
@@ -78,10 +79,6 @@ for (const [col, def] of [['plan', "TEXT NOT NULL DEFAULT 'free'"], ['plan_expir
 }
 try { db.exec("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* already exists */ }
 db.prepare("UPDATE users SET is_admin = 1 WHERE email = ?").run('chukwudebelu.ojijieme@gmail.com');
-if (!REQUIRE_VERIFY) {
-  // verification suspended: unblock anyone who signed up but never verified
-  db.prepare("UPDATE users SET email_verified = 1 WHERE email_verified = 0").run();
-}
 
 // ---- helpers ----
 const json = (res, code, obj) => {
@@ -191,15 +188,16 @@ const server = http.createServer(async (req, res) => {
     if (String(password || '').length < 6) return json(res, 400, { error: 'Password must be at least 6 characters.' });
     if (db.prepare('SELECT id FROM users WHERE email = ?').get(email.toLowerCase())) return json(res, 409, { error: 'An account with this email already exists. Sign in instead.' });
     const token = crypto.randomBytes(16).toString('hex');
-    const verifyNow = REQUIRE_VERIFY ? 0 : 1;
-    db.prepare('INSERT INTO users (email, password_hash, verify_token, email_verified) VALUES (?, ?, ?, ?)')
-      .run(email.toLowerCase(), bcrypt.hashSync(password, 10), REQUIRE_VERIFY ? token : null, verifyNow);
+    // while verification is suspended, accounts are created UNVERIFIED but can sign in;
+    // they stay flagged "email not verified" until verified via the link flow when re-enabled
+    db.prepare('INSERT INTO users (email, password_hash, verify_token, email_verified) VALUES (?, ?, ?, 0)')
+      .run(email.toLowerCase(), bcrypt.hashSync(password, 10), REQUIRE_VERIFY ? token : null);
     if (REQUIRE_VERIFY) {
       sheetQueue(email.toLowerCase(), 'signup', 'pending verification');
       sendVerifyEmail(email.toLowerCase(), token);
       return json(res, 200, { ok: true, needs_verification: true, note: 'Check your inbox for the verification link.' });
     }
-    sheetQueue(email.toLowerCase(), 'signup', 'active');
+    sheetQueue(email.toLowerCase(), 'signup', 'email not verified');
     return json(res, 200, { ok: true, needs_verification: false });
   }
 
@@ -246,7 +244,7 @@ const server = http.createServer(async (req, res) => {
     const best = {};
     for (const r of db.prepare('SELECT kind, MAX(score) s FROM events WHERE user_id = ? GROUP BY kind').all(u.id)) best[r.kind] = r.s;
     const ps = planStatus(u);
-    return json(res, 200, { user: { id: u.id, email: u.email, plan: ps.plan, plan_expires_at: ps.plan_expires_at, is_admin: !!u.is_admin }, stats: { games: st, best }, church: churchInfo({ ...u, ...ps }) });
+    return json(res, 200, { user: { id: u.id, email: u.email, plan: ps.plan, plan_expires_at: ps.plan_expires_at, is_admin: !!u.is_admin, email_verified: !!u.email_verified }, stats: { games: st, best }, church: churchInfo({ ...u, ...ps }) });
   }
 
   // ---- owner dashboard (admin only) ----
