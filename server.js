@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   email_verified INTEGER NOT NULL DEFAULT 0,
   verify_token TEXT,
+  plan TEXT NOT NULL DEFAULT 'free',
+  plan_expires_at TEXT,
+  church_id INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -49,7 +52,27 @@ CREATE TABLE IF NOT EXISTS sheet_sync_queue (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   synced INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS churches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  admin_user_id INTEGER NOT NULL UNIQUE,
+  code TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS church_questions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  church_id INTEGER NOT NULL,
+  category TEXT NOT NULL DEFAULT 'general',
+  question TEXT NOT NULL,
+  options TEXT NOT NULL,        -- JSON array of 4
+  answer INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_cq_church ON church_questions(church_id);
 `);
+for (const [col, def] of [['plan', "TEXT NOT NULL DEFAULT 'free'"], ['plan_expires_at', 'TEXT'], ['church_id', 'INTEGER']]) {
+  try { db.exec(`ALTER TABLE users ADD COLUMN ${col} ${def}`); } catch (e) { /* already exists */ }
+}
 
 // ---- helpers ----
 const json = (res, code, obj) => {
@@ -59,7 +82,7 @@ const json = (res, code, obj) => {
 const readBody = (req, limit = 100000) => new Promise((resolve) => {
   let b = '';
   req.on('data', (d) => { b += d; if (b.length > limit) req.destroy(); });
-  req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
+  req.on('end', () => { req.rawBody = b; try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
 });
 const tokenFrom = (req) => (req.headers.authorization || '').replace(/^Bearer /, '');
 const authedUser = (req) => {
@@ -67,7 +90,7 @@ const authedUser = (req) => {
   if (!t) return null;
   const s = db.prepare('SELECT user_id FROM sessions WHERE token = ?').get(t);
   if (!s) return null;
-  return db.prepare('SELECT id, email, email_verified, created_at FROM users WHERE id = ?').get(s.user_id);
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(s.user_id);
 };
 const okEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(e || ''));
 
@@ -98,6 +121,49 @@ async function sendVerifyEmail(email, token) {
 const SYNC_SECRET = 'deeper-sync-local';
 const sheetQueue = (email, event, status) => {
   try { db.prepare('INSERT INTO sheet_sync_queue (email, event, status) VALUES (?, ?, ?)').run(email, event, status); } catch (e) { console.log('[sheet]', e.message); }
+};
+
+// ---- plans & payments ----
+const PACKS = require('./premium_packs.js');
+const PLANS = {
+  premium_monthly: { label: 'Premium monthly', amount: 500, days: 30 },
+  premium_yearly: { label: 'Premium yearly', amount: 4000, days: 365 },
+  church_monthly: { label: 'Church monthly', amount: 10000, days: 30 },
+};
+const PAYSTACK_KEY = process.env.PAYSTACK_SECRET_KEY || '';
+const paystackEnabled = () => !!PAYSTACK_KEY;
+const FRONT_URL = process.env.DEEPER_APP_URL || 'https://admiralgrant.github.io/bible-quest';
+
+const planStatus = (u) => {
+  const expired = u.plan_expires_at && new Date(u.plan_expires_at).getTime() < Date.now();
+  return expired ? { plan: 'free', plan_expires_at: null } : { plan: u.plan, plan_expires_at: u.plan_expires_at };
+};
+
+const activatePlan = (userId, planKey, churchName) => {
+  const plan = PLANS[planKey];
+  if (!plan) throw new Error('Unknown plan');
+  const expires = new Date(Date.now() + plan.days * 86400000).toISOString();
+  db.prepare('UPDATE users SET plan = ?, plan_expires_at = ? WHERE id = ?').run(planKey, expires, userId);
+  if (planKey === 'church_monthly') {
+    let church = db.prepare('SELECT * FROM churches WHERE admin_user_id = ?').get(userId);
+    if (!church) {
+      const code = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const name = churchName || 'My Church';
+      db.prepare('INSERT INTO churches (name, admin_user_id, code) VALUES (?, ?, ?)').run(name, userId, code);
+      church = db.prepare('SELECT * FROM churches WHERE admin_user_id = ?').get(userId);
+    }
+    db.prepare('UPDATE users SET church_id = ? WHERE id = ?').run(church.id, userId);
+  }
+};
+
+const churchInfo = (u) => {
+  if (!u.church_id) return null;
+  const church = db.prepare('SELECT * FROM churches WHERE id = ?').get(u.church_id);
+  if (!church) return null;
+  const members = db.prepare('SELECT COUNT(*) c FROM users WHERE church_id = ?').get(church.id).c;
+  const games = db.prepare(`SELECT COUNT(*) c FROM events e JOIN users m ON m.id = e.user_id WHERE m.church_id = ?`).get(church.id).c;
+  const qCount = db.prepare('SELECT COUNT(*) c FROM church_questions WHERE church_id = ?').get(church.id).c;
+  return { id: church.id, name: church.name, code: church.code, members, games, questions: qCount, is_admin: church.admin_user_id === u.id };
 };
 
 // ---- routes ----
@@ -160,11 +226,154 @@ const server = http.createServer(async (req, res) => {
   // me
   if (req.method === 'GET' && p === '/me') {
     const u = authedUser(req);
-    if (!u) return json(res, 401, { error: 'Sign in first.' });
-    const games = db.prepare('SELECT COUNT(*) AS c FROM events WHERE user_id = ?').get(u.id).c;
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const st = db.prepare('SELECT COUNT(*) c FROM events WHERE user_id = ?').get(u.id).c;
     const best = {};
-    for (const row of db.prepare("SELECT mode, MAX(score) AS b FROM events WHERE user_id = ? AND mode IS NOT NULL GROUP BY mode").all(u.id)) best[row.mode] = row.b;
-    return json(res, 200, { user: u, stats: { games, best } });
+    for (const r of db.prepare('SELECT kind, MAX(score) s FROM events WHERE user_id = ? GROUP BY kind').all(u.id)) best[r.kind] = r.s;
+    const ps = planStatus(u);
+    return json(res, 200, { user: { id: u.id, email: u.email, plan: ps.plan, plan_expires_at: ps.plan_expires_at }, stats: { games: st, best }, church: churchInfo({ ...u, ...ps }) });
+  }
+
+  // premium packs + church question pack
+  if (req.method === 'GET' && p === '/packs') {
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const ps = planStatus(u);
+    const packs = Object.entries(PACKS).map(([key, pack]) => ({
+      key, title: pack.title, blurb: pack.blurb, count: pack.questions.length,
+      locked: ps.plan === 'free',
+    }));
+    let churchPack = null;
+    if (u.church_id) {
+      const cq = db.prepare('SELECT * FROM church_questions WHERE church_id = ?').all(u.church_id);
+      if (cq.length) churchPack = { key: 'church', title: 'My Church', blurb: 'Questions your church added', count: cq.length, locked: false };
+    }
+    return json(res, 200, { packs, churchPack, plan: ps.plan });
+  }
+  if (req.method === 'GET' && p.startsWith('/packs/') && p.endsWith('/questions')) {
+    const key = p.split('/')[2];
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    if (key === 'church') {
+      if (!u.church_id) return json(res, 403, { error: 'Join a church to see this pack' });
+      const rows = db.prepare('SELECT * FROM church_questions WHERE church_id = ?').all(u.church_id);
+      return json(res, 200, { questions: rows.map((r) => [r.question, JSON.parse(r.options), r.answer]) });
+    }
+    const pack = PACKS[key];
+    if (!pack) return json(res, 404, { error: 'Pack not found' });
+    const ps = planStatus(u);
+    if (ps.plan === 'free') return json(res, 403, { error: 'Premium pack. Upgrade to Deeper Premium to unlock.', locked: true });
+    return json(res, 200, { questions: pack.questions });
+  }
+
+  // ---- payments ----
+  if (req.method === 'GET' && p === '/payconfig') {
+    return json(res, 200, { enabled: paystackEnabled(), public_key: process.env.PAYSTACK_PUBLIC_KEY || '' });
+  }
+  if (req.method === 'POST' && p === '/checkout') {
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const { plan, church_name } = await readBody(req);
+    const cfg = PLANS[plan];
+    if (!cfg) return json(res, 400, { error: 'Unknown plan' });
+    if (!paystackEnabled()) return json(res, 503, { error: 'Payments are not configured yet. Check back soon.', demo: true });
+    const body = JSON.stringify({
+      email: u.email,
+      amount: cfg.amount * 100,
+      currency: 'NGN',
+      metadata: { user_id: u.id, plan, church_name: church_name || null },
+      callback_url: `${FRONT_URL}/#paid=REF`,
+    });
+    const pr = await fetch('https://api.paystack.co/transaction/initialize', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${PAYSTACK_KEY}`, 'Content-Type': 'application/json' },
+      body,
+    });
+    const data = await pr.json();
+    if (!data.status) return json(res, 502, { error: data.message || 'Paystack error' });
+    return json(res, 200, { authorization_url: data.data.authorization_url, reference: data.data.reference });
+  }
+  if (req.method === 'GET' && p === '/paystack/verify') {
+    const ref = url.searchParams.get('reference');
+    if (!ref) return json(res, 400, { error: 'Missing reference' });
+    if (!paystackEnabled()) return json(res, 503, { error: 'Payments are not configured yet.', demo: true });
+    const pr = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
+      headers: { Authorization: `Bearer ${PAYSTACK_KEY}` },
+    });
+    const data = await pr.json();
+    if (!data.status || data.data?.status !== 'success') return json(res, 402, { error: data.message || 'Payment not confirmed' });
+    const meta = data.data.metadata || {};
+    try { activatePlan(meta.user_id, meta.plan, meta.church_name); } catch (e) { console.log('[pay]', e.message); }
+    return json(res, 200, { ok: true, plan: meta.plan });
+  }
+  if (req.method === 'POST' && p === '/webhook/paystack') {
+    if (!paystackEnabled()) return json(res, 503, { error: 'Paystack not configured' });
+    const sig = req.headers['x-paystack-signature'];
+    const expected = createHmac('sha512', PAYSTACK_KEY).update(req.rawBody || '').digest('hex');
+    if (!sig || sig !== expected) return json(res, 401, { error: 'Invalid signature' });
+    const evt = await readBody(req);
+    if (evt.event === 'charge.success') {
+      const meta = evt.data?.metadata || {};
+      if (meta.user_id && meta.plan) {
+        try { activatePlan(meta.user_id, meta.plan, meta.church_name); } catch (e) { console.log('[pay]', e.message); }
+      }
+    }
+    return json(res, 200, { ok: true });
+  }
+  // DEMO ONLY: activates a plan without payment. Refuses to run once Paystack keys exist.
+  if (req.method === 'POST' && p === '/demo-activate') {
+    if (paystackEnabled()) return json(res, 403, { error: 'Demo disabled, Paystack is live.' });
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const { plan, church_name } = await readBody(req);
+    if (!PLANS[plan]) return json(res, 400, { error: 'Unknown plan' });
+    activatePlan(u.id, plan, church_name);
+    return json(res, 200, { ok: true, demo: true });
+  }
+
+  // ---- church ----
+  if (req.method === 'POST' && p === '/church/join') {
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const { code } = await readBody(req);
+    const church = db.prepare('SELECT * FROM churches WHERE code = ?').get(String(code || '').trim().toUpperCase());
+    if (!church) return json(res, 404, { error: 'Church code not found. Ask your church admin for the code.' });
+    db.prepare('UPDATE users SET church_id = ? WHERE id = ?').run(church.id, u.id);
+    return json(res, 200, { ok: true, church: { name: church.name, code: church.code } });
+  }
+  if (req.method === 'POST' && p === '/church/questions') {
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const ps = planStatus(u);
+    if (ps.plan !== 'church_monthly' || !u.church_id) return json(res, 403, { error: 'Church plan required' });
+    const church = db.prepare('SELECT * FROM churches WHERE id = ? AND admin_user_id = ?').get(u.church_id, u.id);
+    if (!church) return json(res, 403, { error: 'Only the church admin can add questions' });
+    const b = await readBody(req);
+    const q = b.question, options = b.options, answer = Number(b.answer);
+    if (!q || !Array.isArray(options) || options.length !== 4 || ![0, 1, 2, 3].includes(answer)) {
+      return json(res, 400, { error: 'Question, 4 options and the correct answer (0-3) are required' });
+    }
+    db.prepare('INSERT INTO church_questions (church_id, category, question, options, answer) VALUES (?, ?, ?, ?, ?)')
+      .run(church.id, b.category || 'general', q, JSON.stringify(options), answer);
+    return json(res, 200, { ok: true });
+  }
+  if (req.method === 'GET' && p === '/packs/church/ids') {
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    if (!u.church_id) return json(res, 403, { error: 'Join a church first' });
+    const rows = db.prepare('SELECT id FROM church_questions WHERE church_id = ? ORDER BY id').all(u.church_id);
+    return json(res, 200, { ids: rows.map((r) => r.id) });
+  }
+  if (req.method === 'DELETE' && p.startsWith('/church/questions/')) {
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const id = Number(p.split('/')[3]);
+    const ps = planStatus(u);
+    if (ps.plan !== 'church_monthly' || !u.church_id) return json(res, 403, { error: 'Church plan required' });
+    const church = db.prepare('SELECT * FROM churches WHERE id = ? AND admin_user_id = ?').get(u.church_id, u.id);
+    if (!church) return json(res, 403, { error: 'Only the church admin can remove questions' });
+    db.prepare('DELETE FROM church_questions WHERE id = ? AND church_id = ?').run(id, church.id);
+    return json(res, 200, { ok: true });
   }
 
   // record an event
