@@ -12,6 +12,9 @@ require('fs').readFileSync('/root/omnicrm/apps/api/.env', 'utf8').split('\n').fo
 });
 const RESEND_KEY = process.env.RESEND_API_KEY || '';
 const APP_URL = process.env.DEEPER_APP_URL || 'https://admiralgrant.github.io/bible-quest';
+// Email verification is SUSPENDED until Resend delivery is fixed.
+// Accounts are auto-verified on signup; flip to '1' to require verification again.
+const REQUIRE_VERIFY = process.env.EMAIL_VERIFY_REQUIRED === '1';
 
 // ---- db ----
 const db = new DatabaseSync('/root/bible-quest-server/deeper.db');
@@ -75,6 +78,10 @@ for (const [col, def] of [['plan', "TEXT NOT NULL DEFAULT 'free'"], ['plan_expir
 }
 try { db.exec("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* already exists */ }
 db.prepare("UPDATE users SET is_admin = 1 WHERE email = ?").run('chukwudebelu.ojijieme@gmail.com');
+if (!REQUIRE_VERIFY) {
+  // verification suspended: unblock anyone who signed up but never verified
+  db.prepare("UPDATE users SET email_verified = 1 WHERE email_verified = 0").run();
+}
 
 // ---- helpers ----
 const json = (res, code, obj) => {
@@ -184,11 +191,16 @@ const server = http.createServer(async (req, res) => {
     if (String(password || '').length < 6) return json(res, 400, { error: 'Password must be at least 6 characters.' });
     if (db.prepare('SELECT id FROM users WHERE email = ?').get(email.toLowerCase())) return json(res, 409, { error: 'An account with this email already exists. Sign in instead.' });
     const token = crypto.randomBytes(16).toString('hex');
-    db.prepare('INSERT INTO users (email, password_hash, verify_token) VALUES (?, ?, ?)')
-      .run(email.toLowerCase(), bcrypt.hashSync(password, 10), token);
-    sheetQueue(email.toLowerCase(), 'signup', 'pending verification');
-    sendVerifyEmail(email.toLowerCase(), token);
-    return json(res, 200, { ok: true, needs_verification: true, note: 'Check your inbox for the verification link.' });
+    const verifyNow = REQUIRE_VERIFY ? 0 : 1;
+    db.prepare('INSERT INTO users (email, password_hash, verify_token, email_verified) VALUES (?, ?, ?, ?)')
+      .run(email.toLowerCase(), bcrypt.hashSync(password, 10), REQUIRE_VERIFY ? token : null, verifyNow);
+    if (REQUIRE_VERIFY) {
+      sheetQueue(email.toLowerCase(), 'signup', 'pending verification');
+      sendVerifyEmail(email.toLowerCase(), token);
+      return json(res, 200, { ok: true, needs_verification: true, note: 'Check your inbox for the verification link.' });
+    }
+    sheetQueue(email.toLowerCase(), 'signup', 'active');
+    return json(res, 200, { ok: true, needs_verification: false });
   }
 
   // login
@@ -196,7 +208,7 @@ const server = http.createServer(async (req, res) => {
     const { email, password } = await readBody(req);
     const u = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email || '').toLowerCase());
     if (!u || !bcrypt.compareSync(String(password || ''), u.password_hash)) return json(res, 401, { error: 'Wrong email or password.' });
-    if (!u.email_verified) return json(res, 403, { error: 'Verify your email first. Check your inbox (and spam).', needs_verification: true, email: u.email });
+    if (!u.email_verified && REQUIRE_VERIFY) return json(res, 403, { error: 'Verify your email first. Check your inbox (and spam).', needs_verification: true, email: u.email });
     const token = crypto.randomBytes(24).toString('hex');
     db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, u.id);
     sheetQueue(u.email, 'sign_in', 'active');
@@ -215,6 +227,7 @@ const server = http.createServer(async (req, res) => {
 
   // resend verification
   if (req.method === 'POST' && p === '/auth/resend') {
+    if (!REQUIRE_VERIFY) return json(res, 400, { error: 'Email verification is currently suspended.' });
     const { email } = await readBody(req);
     const u = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email || '').toLowerCase());
     if (!u) return json(res, 404, { error: 'No account with this email. Register first.' });
