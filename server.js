@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS sheet_sync_queue (
   email TEXT NOT NULL,
   event TEXT NOT NULL,          -- signup | verified | sign_in
   status TEXT NOT NULL,
+  name TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   synced INTEGER NOT NULL DEFAULT 0
 );
@@ -78,6 +79,14 @@ for (const [col, def] of [['plan', "TEXT NOT NULL DEFAULT 'free'"], ['plan_expir
   try { db.exec(`ALTER TABLE users ADD COLUMN ${col} ${def}`); } catch (e) { /* already exists */ }
 }
 try { db.exec("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* already exists */ }
+for (const [col, def] of [
+  ['first_name', 'TEXT'], ['middle_name', 'TEXT'], ['last_name', 'TEXT'],
+  ['phone', 'TEXT'], ['country', 'TEXT'], ['state', 'TEXT'], ['city', 'TEXT'],
+  ['church_name', 'TEXT'], ['birth_date', 'TEXT'], ['referral_source', 'TEXT'],
+  ['preferred_language', 'TEXT'], ['pseudonym', 'TEXT'],
+]) {
+  try { db.exec(`ALTER TABLE users ADD COLUMN ${col} ${def}`); } catch (e) { /* already exists */ }
+}
 db.prepare("UPDATE users SET is_admin = 1 WHERE email = ?").run('chukwudebelu.ojijieme@gmail.com');
 
 // ---- helpers ----
@@ -125,8 +134,8 @@ async function sendVerifyEmail(email, token) {
 }
 
 const SYNC_SECRET = 'deeper-sync-local';
-const sheetQueue = (email, event, status) => {
-  try { db.prepare('INSERT INTO sheet_sync_queue (email, event, status) VALUES (?, ?, ?)').run(email, event, status); } catch (e) { console.log('[sheet]', e.message); }
+const sheetQueue = (email, event, status, name) => {
+  try { db.prepare('INSERT INTO sheet_sync_queue (email, event, status, name) VALUES (?, ?, ?, ?)').run(email, event, status, name || null); } catch (e) { console.log('[sheet]', e.message); }
 };
 
 // ---- plans & payments ----
@@ -183,21 +192,27 @@ const server = http.createServer(async (req, res) => {
 
   // register
   if (req.method === 'POST' && p === '/auth/register') {
-    const { email, password } = await readBody(req);
+    const b = await readBody(req);
+    const email = String(b.email || '').trim();
+    const password = String(b.password || '');
+    const firstName = String(b.first_name || '').trim();
+    const lastName = String(b.last_name || '').trim();
+    const middleName = String(b.middle_name || '').trim();
     if (!okEmail(email)) return json(res, 400, { error: 'Enter a valid email address.' });
     if (String(password || '').length < 6) return json(res, 400, { error: 'Password must be at least 6 characters.' });
+    if (!firstName || !lastName) return json(res, 400, { error: 'First name and last name are required.' });
     if (db.prepare('SELECT id FROM users WHERE email = ?').get(email.toLowerCase())) return json(res, 409, { error: 'An account with this email already exists. Sign in instead.' });
     const token = crypto.randomBytes(16).toString('hex');
     // while verification is suspended, accounts are created UNVERIFIED but can sign in;
     // they stay flagged "email not verified" until verified via the link flow when re-enabled
-    db.prepare('INSERT INTO users (email, password_hash, verify_token, email_verified) VALUES (?, ?, ?, 0)')
-      .run(email.toLowerCase(), bcrypt.hashSync(password, 10), REQUIRE_VERIFY ? token : null);
+    db.prepare('INSERT INTO users (email, password_hash, verify_token, email_verified, first_name, middle_name, last_name) VALUES (?, ?, ?, 0, ?, ?, ?)')
+      .run(email.toLowerCase(), bcrypt.hashSync(password, 10), REQUIRE_VERIFY ? token : null, firstName, middleName, lastName);
     if (REQUIRE_VERIFY) {
-      sheetQueue(email.toLowerCase(), 'signup', 'pending verification');
+      sheetQueue(email.toLowerCase(), 'signup', 'pending verification', `${firstName} ${lastName}`.trim());
       sendVerifyEmail(email.toLowerCase(), token);
       return json(res, 200, { ok: true, needs_verification: true, note: 'Check your inbox for the verification link.' });
     }
-    sheetQueue(email.toLowerCase(), 'signup', 'email not verified');
+    sheetQueue(email.toLowerCase(), 'signup', 'email not verified', `${firstName} ${lastName}`.trim());
     return json(res, 200, { ok: true, needs_verification: false });
   }
 
@@ -244,7 +259,31 @@ const server = http.createServer(async (req, res) => {
     const best = {};
     for (const r of db.prepare('SELECT kind, MAX(score) s FROM events WHERE user_id = ? GROUP BY kind').all(u.id)) best[r.kind] = r.s;
     const ps = planStatus(u);
-    return json(res, 200, { user: { id: u.id, email: u.email, plan: ps.plan, plan_expires_at: ps.plan_expires_at, is_admin: !!u.is_admin, email_verified: !!u.email_verified }, stats: { games: st, best }, church: churchInfo({ ...u, ...ps }) });
+    return json(res, 200, { user: { id: u.id, email: u.email, plan: ps.plan, plan_expires_at: ps.plan_expires_at, is_admin: !!u.is_admin, email_verified: !!u.email_verified, first_name: u.first_name, middle_name: u.middle_name, last_name: u.last_name, phone: u.phone, country: u.country, state: u.state, city: u.city, church_name: u.church_name, birth_date: u.birth_date, referral_source: u.referral_source, preferred_language: u.preferred_language, pseudonym: u.pseudonym }, stats: { games: st, best }, church: churchInfo({ ...u, ...ps }) });
+  }
+
+  // update profile (completion popup + edits)
+  if (req.method === 'POST' && p === '/profile') {
+    const u = authedUser(req);
+    if (!u) return json(res, 401, { error: 'Sign in required' });
+    const b = await readBody(req);
+    const fields = ['first_name', 'middle_name', 'last_name', 'phone', 'country', 'state', 'city', 'church_name', 'birth_date', 'referral_source', 'preferred_language', 'pseudonym'];
+    const sets = [];
+    const vals = [];
+    for (const f of fields) {
+      if (b[f] !== undefined) {
+        sets.push(`${f} = ?`);
+        vals.push(String(b[f] || '').trim().slice(0, 120));
+      }
+    }
+    if (sets.length) {
+      db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, u.id);
+      const nu = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id);
+      const name = `${nu.first_name || ''} ${nu.last_name || ''}`.trim();
+      if (name) sheetQueue(nu.email, 'profile_updated', 'active', name);
+    }
+    const nu = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id);
+    return json(res, 200, { ok: true, user: { first_name: nu.first_name, middle_name: nu.middle_name, last_name: nu.last_name, phone: nu.phone, country: nu.country, state: nu.state, city: nu.city, church_name: nu.church_name, birth_date: nu.birth_date, referral_source: nu.referral_source, preferred_language: nu.preferred_language, pseudonym: nu.pseudonym } });
   }
 
   // ---- owner dashboard (admin only) ----
@@ -272,7 +311,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { users, verified, allGames, today, byMode, planCounts, activeSubs, revenue, gamesByDay, signupsByDay, churches });
     }
     if (p === '/admin/recent') {
-      const users = db.prepare('SELECT id, email, plan, email_verified, church_id, created_at FROM users ORDER BY id DESC LIMIT 20').all();
+      const users = db.prepare('SELECT id, email, first_name, last_name, phone, country, city, church_name, referral_source, pseudonym, plan, email_verified, church_id, created_at FROM users ORDER BY id DESC LIMIT 20').all();
       const games = db.prepare('SELECT e.kind, e.mode, e.score, e.correct, e.total, e.created_at, u.email FROM events e JOIN users u ON u.id = e.user_id ORDER BY e.id DESC LIMIT 20').all();
       return json(res, 200, { users, games });
     }
@@ -453,9 +492,10 @@ const server = http.createServer(async (req, res) => {
 
   // leaderboard
   if (req.method === 'GET' && p === '/leaderboard') {
-    const rows = db.prepare(`SELECT u.email, COUNT(e.id) AS games, MAX(e.score) AS best
+    const rows = db.prepare(`SELECT u.email, u.pseudonym, u.first_name, u.last_name, COUNT(e.id) AS games, MAX(e.score) AS best
       FROM events e JOIN users u ON u.id = e.user_id GROUP BY e.user_id ORDER BY games DESC LIMIT 10`).all();
-    return json(res, 200, { board: rows });
+    const mask = (em) => em ? em.split('@')[0].slice(0, 2) + '***' : 'player';
+    return json(res, 200, { board: rows.map((r) => ({ name: r.pseudonym || r.first_name || mask(r.email), games: r.games, best: r.best })) });
   }
 
   // internal sheet sync (local sync script only)
