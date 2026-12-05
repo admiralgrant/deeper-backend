@@ -43,6 +43,7 @@ for r in rows:
         r['event'].replace('_', ' ').title(),
         r['status'].title(),
         r['created_at'],
+        r.get('name') or '',
         '',
     ])
 print(json.dumps({'values': out, 'ids': ids}))
@@ -53,7 +54,7 @@ IDS=$($PY -c "import json,sys; print(json.dumps(json.loads(sys.argv[1])['ids']))
 VALS=$($PY -c "import json,sys; print(json.dumps(json.loads(sys.argv[1])['values']))" "$VALUES")
 
 if [ "$COUNT" != "0" ] && [ "$(echo "$VALS" | $PY -c "import json,sys; print(len(json.load(sys.stdin)))")" != "0" ]; then
-  $COMPOSIO execute GOOGLESHEETS_UPDATE_VALUES_BATCH -d "{\"spreadsheet_id\": \"$SHEET_ID\", \"range\": \"Sheet1!A$NEXT\", \"values\": $VALS}" > /dev/null 2>&1
+  $COMPOSIO execute GOOGLESHEETS_UPDATE_VALUES_BATCH -d "{\"spreadsheet_id\": \"$SHEET_ID\", \"valueInputOption\": \"RAW\", \"data\": [{\"range\": \"Sheet1!A$NEXT\", \"values\": $VALS}]}" > /dev/null 2>&1
   $PY - "$IDS" <<'PYEOF'
 import json, sys, urllib.request
 ids = json.loads(sys.argv[1])
